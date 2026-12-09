@@ -6,6 +6,9 @@ SERVICE=ss-alpine
 DIR=/etc/ss-alpine
 CONFIG=$DIR/config.json
 RESTART_PENDING=$DIR/.restart-pending
+MANAGER=$DIR/manage.sh
+SHORTCUT=/usr/local/bin/ss
+shortcut_temp=''
 # User-facing output bypasses the detailed installation log.
 exec 3>&1
 cyan='' green='' yellow='' red='' reset=''
@@ -31,7 +34,7 @@ cleanup() {
             rollback_dir=''
         fi
     fi
-    for staged_file in "$temp" "$unit_temp" "$binary_temp" "$restore_temp"; do
+    for staged_file in "$temp" "$unit_temp" "$binary_temp" "$restore_temp" "$shortcut_temp"; do
         if [ -n "$staged_file" ]; then rm -f "$staged_file" || true; fi
     done
     if [ -n "$rollback_dir" ]; then rm -rf "$rollback_dir" || true; fi
@@ -143,7 +146,7 @@ interactive_config() {
 }
 usage() {
     cat <<'EOF'
-用法：sh install.sh [install|show|start|stop|restart|status|uninstall]
+用法：sh install.sh [install|menu|show|start|stop|restart|status|uninstall]
 首次安装在终端中默认询问配置。--non-interactive 跳过询问，--interactive 强制交互。
 SS_PORT / SS_PASSWORD / SS_METHOD 仅用于首次安装；其他选项见说明：
   SS_PORT=22335
@@ -161,9 +164,11 @@ valid_host() {
 
 show() {
     [ -f "$CONFIG" ] || fail "尚未安装"
+    selected_port=${1:-$(jq -r .server_port "$CONFIG")}
+    selected=$(jq -ce --argjson port "$selected_port" '[., ((.servers // .shadowsocks // [])[] | select(.disabled != true))] | map(select((.server_port // .port) == $port))[0] // empty' "$CONFIG") || fail "未找到该端口"
     line
     printf '  连接信息\n\n  监听地址   %s\n  端口       %s · TCP / UDP\n  加密方式   %s\n  配置文件   %s\n' \
-        "$(jq -r .server "$CONFIG")" "$(jq -r .server_port "$CONFIG")" "$(jq -r .method "$CONFIG")" "$CONFIG" >&3
+        "$(printf '%s' "$selected" | jq -r '.server // .address')" "$selected_port" "$(printf '%s' "$selected" | jq -r .method)" "$CONFIG" >&3
     host=${SS_HOST:-}
     if [ -z "$host" ]; then
         printf '%s\n' "正在查询公网 IP，以生成 SS 链接……" >&2
@@ -174,11 +179,11 @@ show() {
     fi
     if [ -n "$host" ] && valid_host "$host"; then
         case "$host" in *:*) host="[$host]";; esac
-        credentials=$(jq -jr '.method,":",.password' "$CONFIG" | base64 | tr -d '\n=' | tr '+/' '-_')
-        port=$(jq -r '.server_port' "$CONFIG")
+        credentials=$(printf '%s' "$selected" | jq -jr '.method,":",.password' | base64 | tr -d '\n=' | tr '+/' '-_')
+        port=$selected_port
         printf '\n%s  客户端导入链接（含密码）：%s\n\nss://%s@%s:%s#Shadowsocks\n' "$green" "$reset" "$credentials" "$host" "$port"
     else
-        printf '%s\n' "公网 IP 查询失败。生成链接：SS_HOST=你的公网IP或域名 sh install.sh show" "查看密码：jq -r .password $CONFIG"
+        printf '%s\n' "公网 IP 查询失败。生成链接：SS_HOST=你的公网IP或域名 sh install.sh show" "可在指定 SS_HOST 后重新查看。"
     fi
 }
 interactive=0
@@ -192,7 +197,7 @@ case "$action" in
     install)
         if [ ! -f "$CONFIG" ] && [ -t 0 ] && [ -t 1 ]; then interactive=1; fi;;
 esac
-case "$action" in install|show|start|stop|restart|status|uninstall) ;; *) usage; exit 1;; esac
+case "$action" in install|menu|show|start|stop|restart|status|uninstall) ;; *) usage; exit 1;; esac
 [ "$(id -u)" -eq 0 ] || fail "请以 root 运行"
 [ -f /etc/os-release ] || fail "无法识别系统"
 # shellcheck disable=SC1091
@@ -318,7 +323,20 @@ service_owns_listeners() (
         }'
 )
 
+all_listeners_ready() {
+    while IFS=' ' read -r checked_port checked_mode; do
+        service_owns_listeners "$1" "$checked_port" "$checked_mode" || return 1
+    done <<EOF
+$ready_listeners
+EOF
+}
+
 wait_for_service() (
+    ready_listeners=$(jq -er '
+        (.mode // "tcp_only") as $default
+        | [., ((.servers // .shadowsocks // [])[] | select(.disabled != true))]
+        | .[] | [(.server_port // .port), (.mode // $default)] | join(" ")
+    ' "$CONFIG") || return 1
     ready_port=$(jq -er '.server_port | select(type == "number" and . == floor and . >= 1 and . <= 65535)' "$CONFIG") || {
         printf '%s\n' '服务就绪检查失败：配置中的监听端口无效。' >&2
         return 1
@@ -344,7 +362,7 @@ wait_for_service() (
                         { previous = $0 }
                         END { exit !found }
                     ' &&
-                    service_owns_listeners "$ready_pid" "$ready_port" "$ready_mode" &&
+                    all_listeners_ready "$ready_pid" &&
                     [ "$(service_pid 2>/dev/null)" = "$ready_pid" ]; then
                     return 0
                 fi
@@ -362,7 +380,190 @@ wait_for_service() (
     fi
     return 1
 )
+managed_shortcut() {
+    [ ! -L "$SHORTCUT" ] && [ -f "$SHORTCUT" ] &&
+        grep -Fxq '# ss-alpine managed shortcut' "$SHORTCUT"
+}
+
+install_shortcut() {
+    if [ ! -f "$0" ]; then
+        warn '请先将安装脚本下载到文件再运行，以安装 ss 管理命令。'
+        return
+    fi
+    shortcut_temp=$(mktemp "$DIR/.manage.XXXXXX")
+    install -m 700 "$0" "$shortcut_temp"
+    mv -f "$shortcut_temp" "$MANAGER"
+    shortcut_temp=''
+    mkdir -p /usr/local/bin
+    if { [ -e "$SHORTCUT" ] || [ -L "$SHORTCUT" ]; } && ! managed_shortcut; then
+        warn "已有 $SHORTCUT。菜单入口：sh $MANAGER menu"
+        return
+    fi
+    shortcut_temp=$(mktemp /usr/local/bin/.ss-alpine.XXXXXX)
+    cat > "$shortcut_temp" <<'EOF'
+#!/bin/sh
+# ss-alpine managed shortcut
+if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ] && [ "$(id -u)" = 0 ]; then
+    exec /bin/sh /etc/ss-alpine/manage.sh menu
+fi
+for socket_tool in /usr/bin/ss /usr/sbin/ss /bin/ss /sbin/ss; do
+    if [ -x "$socket_tool" ]; then exec "$socket_tool" "$@"; fi
+done
+printf '%s\n' '找不到系统 ss 命令。' >&2
+exit 127
+EOF
+    chmod 755 "$shortcut_temp"
+    mv -f "$shortcut_temp" "$SHORTCUT"
+    shortcut_temp=''
+    printf '  多用户管理   ss（root 终端）\n' >&3
+}
+
+list_users() {
+    jq -r '
+        . as $root | [., ((.servers // .shadowsocks // [])[] | select(.disabled != true))]
+        | .[] | "  \(.server_port // .port)  \(.method)  \(if .server_port == $root.server_port then "主用户" else (.remarks // .name // "附加用户") end)"
+    ' "$CONFIG"
+}
+
+change_user_password() {
+    printf '  新密码（留空随机生成，输入隐藏）：' >&3
+    stty -echo < /dev/tty
+    tty_hidden=1
+    read_answer
+    stty echo < /dev/tty
+    tty_hidden=0
+    printf '\n' >&3
+    user_password=$answer
+    if [ -z "$user_password" ]; then
+        user_password=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
+        [ "${#user_password}" = 48 ] || fail '生成随机密码失败'
+    fi
+}
+
+edit_user() {
+    acquire_lock
+    if jq -e 'has("shadowsocks")' "$CONFIG" >/dev/null; then
+        fail '检测到手工维护的 shadowsocks 数组，请先迁移为 servers。'
+    fi
+    log=$(mktemp /var/log/ss-alpine/install.log.XXXXXX)
+    temp=$(mktemp "$DIR/.config.XXXXXX")
+    # Pass the password over stdin so it does not appear in the process arguments.
+    printf '%s' "${user_password:-}" | jq -Rs --arg op "$choice" --argjson port "$user_port" --arg name "${user_name:-}" --slurpfile current "$CONFIG" '
+        . as $password | $current[0]
+        | if $op == "2" then
+            if (.server_port == $port or any((.servers // [])[]; (.server_port // .port) == $port)) then
+                error("端口已配置")
+            else
+                . as $base | .servers += [{
+                    server:$base.server, server_port:$port, method:$base.method,
+                    mode:($base.mode // "tcp_only"), password:$password, remarks:$name
+                }]
+            end
+          elif $op == "3" and .server_port == $port then .password = $password
+          elif $op == "3" then
+            (.servers[] | select((.server_port // .port) == $port)).password = $password
+          else .servers |= map(select((.server_port // .port) != $port))
+          end
+    ' > "$temp" 2>>"$log"
+    if [ "$choice" != 2 ] && ! jq -e --argjson port "$user_port" '
+        .server_port == $port or any((.servers // [])[]; (.server_port // .port) == $port and .disabled != true)
+    ' "$CONFIG" >/dev/null; then
+        fail '该用户已不存在。'
+    fi
+    validate_config "$temp"
+    chown root:ss-alpine "$temp"
+    chmod 640 "$temp"
+    rollback_dir=$(mktemp -d "$DIR/.rollback.XXXXXX")
+    cp -p "$CONFIG" "$rollback_dir/config"
+    if service_action status >/dev/null 2>&1; then was_running=1; fi
+    transaction=1
+    config_changed=1
+    mv -f "$temp" "$CONFIG"
+    service_touched=1
+    if [ "$was_running" = 1 ]; then
+        service_action restart >>"$log" 2>&1
+    else
+        service_action start >>"$log" 2>&1
+    fi
+    wait_for_service >>"$log" 2>&1 || fail '新配置未就绪，请检查端口占用与日志。'
+    transaction=0
+    rm -f "$RESTART_PENDING"
+    rm -rf "$rollback_dir"
+    rollback_dir=''
+    rmdir "$lock_dir"
+    lock_dir=''
+    log=''
+    ok '用户配置已生效'
+    if [ "$choice" != 4 ]; then show "$user_port"; fi
+}
+
+manage_users() {
+    [ -t 0 ] && [ -t 1 ] || fail '菜单需要交互式终端。'
+    [ -f "$CONFIG" ] || fail '请先安装 Shadowsocks。'
+    while :; do
+        printf '\n  Shadowsocks 多用户管理\n\n  1. 列出用户及查看链接\n  2. 新增用户\n  3. 修改密码\n  4. 删除用户\n  0. 退出\n\n  请选择：' >&3
+        read_answer
+        choice=$answer
+        case "$choice" in
+            0|'') return 0;;
+            1|2|3|4) ;;
+            *) warn '请输入菜单编号。'; continue;;
+        esac
+        list_users
+        printf '  输入端口（留空返回）：' >&3
+        read_answer
+        user_port=$answer
+        case "$user_port" in
+            '') continue;;
+            0*|*[!0-9]*|??????*) warn '端口必须为 1024–65535。'; continue;;
+        esac
+        if [ "$user_port" -lt 1024 ] || [ "$user_port" -gt 65535 ]; then
+            warn '端口必须为 1024–65535。'
+            continue
+        fi
+        if jq -e --argjson port "$user_port" '
+            .server_port == $port or any((.servers // [])[]; (.server_port // .port) == $port and .disabled != true)
+        ' "$CONFIG" >/dev/null; then
+            case "$choice" in
+                1) show "$user_port"; continue;;
+                2) warn '该端口已配置。'; continue;;
+            esac
+        elif [ "$choice" != 2 ]; then
+            warn '未找到该用户。'
+            continue
+        fi
+        case "$choice" in
+            2)
+                printf '  用户名称（字母、数字、下划线或连字符）：' >&3
+                read_answer
+                user_name=$answer
+                case "$user_name" in
+                    ''|*[!a-zA-Z0-9_-]*) warn '用户名称格式有误。'; continue;;
+                esac
+                change_user_password
+                ;;
+            3) change_user_password;;
+            4)
+                if [ "$user_port" = "$(jq -r .server_port "$CONFIG")" ]; then
+                    warn '主用户可修改密码。删除操作限附加用户。'
+                    continue
+                fi
+                printf '  确认删除端口 %s 的用户？[y/N]：' "$user_port" >&3
+                read_answer
+                case "$answer" in y|Y) ;; *) continue;; esac
+                ;;
+        esac
+        set +e
+        (set -e; trap cleanup EXIT; edit_user)
+        edit_status=$?
+        set -e
+        user_password=''
+        case "$edit_status" in 130|143) return "$edit_status";; esac
+    done
+}
+
 case "$action" in
+    menu) manage_users; exit;;
     show) show; exit;;
     status) service_action status; exit;;
     start|stop|restart) acquire_lock; service_action "$action"; exit;;
@@ -377,6 +578,8 @@ case "$action" in
             rm -f "/etc/systemd/system/$SERVICE.service"
             systemctl daemon-reload
         fi
+        if managed_shortcut; then rm -f "$SHORTCUT"; fi
+        rm -f "$MANAGER"
         printf '%s\n' "服务已移除，配置及软件包保留。配置目录：$DIR"
         exit;;
 esac
@@ -494,7 +697,7 @@ if [ ! -f "$CONFIG" ] || [ -n "${SS_LISTEN:-}" ]; then
             '{server:$listen,server_port:$port,password:$password,method:$method,mode:"tcp_and_udp",timeout:300,ipv6_only:false}' > "$temp"
     else
         jq --arg listen "$SS_LISTEN" '
-            .server = $listen | if $listen == "::" then .ipv6_only = false else . end
+            .server = $listen | if has("servers") then .servers |= map(del(.address) | .server = $listen) else . end | if $listen == "::" then .ipv6_only = false else . end
         ' "$CONFIG" > "$temp"
     fi
     chown root:ss-alpine "$temp"
@@ -613,6 +816,7 @@ fi
 transaction=0
 }
 install_main >> "$log" 2>&1
+install_shortcut >> "$log" 2>&1
 rmdir "$lock_dir"
 lock_dir=''
 line

@@ -113,6 +113,8 @@ if [ ! -f /etc/alpine-release ]; then
     python3 - "$binary" <<'PY'
 import json
 import os
+import pty
+import select
 from pathlib import Path
 import socket
 import subprocess
@@ -207,6 +209,30 @@ elif action not in ("stop", "daemon-reload", "reset-failed"):
         return subprocess.run(["sh", "/src/install.sh", "--non-interactive"],
                               env=environment, text=True, capture_output=True, timeout=60)
 
+    def menu(steps):
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execve("/usr/local/bin/ss", ["ss"], env)
+        data = b""
+        try:
+            for prompt, answer in steps + [("请选择：", "0")]:
+                marker = prompt.encode()
+                deadline = time.monotonic() + 20
+                while marker not in data:
+                    assert time.monotonic() < deadline, data
+                    if select.select([fd], [], [], 0.2)[0]:
+                        data += os.read(fd, 4096)
+                data = data.split(marker, 1)[1]
+                os.write(fd, (answer + "\n").encode())
+            _, status = os.waitpid(pid, 0)
+            pid = None
+            assert os.waitstatus_to_exitcode(status) == 0
+        finally:
+            if pid is not None:
+                os.kill(pid, 9)
+                os.waitpid(pid, 0)
+            os.close(fd)
+
     try:
         initial = install(env)
         assert initial.returncode == 0, initial.stdout + initial.stderr
@@ -226,6 +252,24 @@ elif action not in ("stop", "daemon-reload", "reset-failed"):
         activated = install(env)
         assert activated.returncode == 0, activated.stdout + activated.stderr
         assert pidfile.read_text() != before_pid, activated.stdout
+        wait_for_listener("127.0.0.3")
+        previous = config.read_bytes()
+
+        with socket.socket() as extra:
+            extra.bind(("127.0.0.3", 0))
+            extra_port = extra.getsockname()[1]
+        port_prompt = ("输入端口", str(extra_port))
+        menu([("请选择：", "2"), port_prompt, ("用户名称", "alice"),
+              ("输入隐藏）：", "")])
+        account = json.loads(config.read_text())["servers"][0]
+        assert account["server_port"] == extra_port and account["remarks"] == "alice"
+        assert len(account["password"]) == 48
+        with socket.create_connection(("127.0.0.3", extra_port), timeout=1):
+            pass
+        menu([("请选择：", "3"), port_prompt, ("输入隐藏）：", "replacement")])
+        assert json.loads(config.read_text())["servers"][0]["password"] == "replacement"
+        menu([("请选择：", "4"), port_prompt, ("[y/N]：", "y")])
+        assert not json.loads(config.read_text())["servers"]
         wait_for_listener("127.0.0.3")
         previous = config.read_bytes()
 
