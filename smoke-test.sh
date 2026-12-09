@@ -263,6 +263,8 @@ elif action not in ("stop", "daemon-reload", "reset-failed"):
         port_prompt = ("输入端口", str(extra_port))
         menu([("请选择：", "2"), port_prompt, ("用户名称", "alice"),
               ("输入隐藏）：", "")], link_label=f"@example.com:{extra_port}#alice")
+        menu([("请选择：", "1"), (f"@example.com:{port}#admin", None),
+              (f"@example.com:{extra_port}#alice", None)])
         account = json.loads(config.read_text())["servers"][0]
         assert account["server_port"] == extra_port and account["remarks"] == "alice"
         assert len(account["password"]) == 48

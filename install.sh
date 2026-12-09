@@ -162,6 +162,25 @@ valid_host() {
     case "$1" in *[!a-zA-Z0-9.:_-]*) return 1;; esac
 }
 
+resolve_link_host() {
+    host=${SS_HOST:-}
+    if [ -z "$host" ]; then
+        printf '%s\n' "正在查询公网 IP，以生成 SS 链接……" >&2
+        host=$(curl -4 --fail --silent --show-error --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null) || host=
+        if [ -z "$host" ]; then
+            host=$(curl -6 --fail --silent --show-error --connect-timeout 3 --max-time 5 https://api6.ipify.org 2>/dev/null) || host=
+        fi
+    fi
+    [ -n "$host" ] && valid_host "$host" || return 1
+    case "$host" in *:*) host="[$host]";; esac
+}
+
+print_user_link() {
+    credentials=$(printf '%s' "$1" | jq -jr '.method,":",.password' | base64 | tr -d '\n=' | tr '+/' '-_')
+    link_label=$(printf '%s' "$3" | jq -sRr @uri)
+    printf 'ss://%s@%s:%s#%s\n' "$credentials" "$host" "$2" "$link_label"
+}
+
 show() {
     [ -f "$CONFIG" ] || fail "尚未安装"
     primary_port=$(jq -r .server_port "$CONFIG")
@@ -176,23 +195,14 @@ show() {
     printf '  用户       %s\n' "$user_label" >&3
     printf '  连接信息\n\n  监听地址   %s\n  端口       %s · TCP / UDP\n  加密方式   %s\n  配置文件   %s\n' \
         "$(printf '%s' "$selected" | jq -r '.server // .address')" "$selected_port" "$(printf '%s' "$selected" | jq -r .method)" "$CONFIG" >&3
-    host=${SS_HOST:-}
-    if [ -z "$host" ]; then
-        printf '%s\n' "正在查询公网 IP，以生成 SS 链接……" >&2
-        host=$(curl -4 --fail --silent --show-error --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null) || host=
-        if [ -z "$host" ]; then
-            host=$(curl -6 --fail --silent --show-error --connect-timeout 3 --max-time 5 https://api6.ipify.org 2>/dev/null) || host=
-        fi
-    fi
-    if [ -n "$host" ] && valid_host "$host"; then
-        case "$host" in *:*) host="[$host]";; esac
-        credentials=$(printf '%s' "$selected" | jq -jr '.method,":",.password' | base64 | tr -d '\n=' | tr '+/' '-_')
-        link_label=$(printf '%s' "$user_label" | jq -sRr @uri)
-        printf '\n%s  客户端导入链接（含密码）：%s\n\nss://%s@%s:%s#%s\n' "$green" "$reset" "$credentials" "$host" "$selected_port" "$link_label"
+    if resolve_link_host; then
+        printf '\n%s  客户端导入链接（含密码）：%s\n\n' "$green" "$reset"
+        print_user_link "$selected" "$selected_port" "$user_label"
     else
-        printf '%s\n' "公网 IP 查询失败。生成链接：SS_HOST=你的公网IP或域名 sh install.sh show" "可在指定 SS_HOST 后重新查看。"
+        warn '公网 IP 查询失败。可指定 SS_HOST 后重新查看。'
     fi
 }
+
 interactive=0
 case "${1:-install}" in -h|--help|help) usage; exit 0;; esac
 [ "$#" -le 1 ] || { usage; exit 1; }
@@ -432,6 +442,30 @@ list_users() {
     ' "$CONFIG"
 }
 
+list_user_links() {
+    if ! resolve_link_host; then
+        list_users
+        warn '公网 IP 查询失败。可运行 SS_HOST=你的公网IP或域名 ss 后重新查看。'
+        return
+    fi
+    records=$(jq -c '
+        (. + {display_name:"admin"}),
+        ((.servers // .shadowsocks // [])[]
+            | select(.disabled != true)
+            | . + {display_name:(.remarks // .name // "Shadowsocks")})
+    ' "$CONFIG")
+    printf '\n  用户及导入链接（含密码）\n\n' >&3
+    while IFS= read -r record; do
+        name=$(printf '%s' "$record" | jq -r .display_name)
+        user_link_port=$(printf '%s' "$record" | jq -r '.server_port // .port')
+        printf '  %s · %s\n' "$name" "$user_link_port" >&3
+        print_user_link "$record" "$user_link_port" "$name" >&3
+        printf '\n' >&3
+    done <<EOF
+$records
+EOF
+}
+
 change_user_password() {
     printf '  新密码（留空随机生成，输入隐藏）：' >&3
     stty -echo < /dev/tty
@@ -508,12 +542,13 @@ manage_users() {
     [ -t 0 ] && [ -t 1 ] || fail '菜单需要交互式终端。'
     [ -f "$CONFIG" ] || fail '请先安装 Shadowsocks。'
     while :; do
-        printf '\n  Shadowsocks 多用户管理\n\n  1. 列出用户及查看链接\n  2. 新增用户\n  3. 修改密码\n  4. 删除用户\n  0. 退出\n\n  请选择：' >&3
+        printf '\n  Shadowsocks 多用户管理\n\n  1. 查看所有用户及链接\n  2. 新增用户\n  3. 修改密码\n  4. 删除用户\n  0. 退出\n\n  请选择：' >&3
         read_answer
         choice=$answer
         case "$choice" in
             0|'') return 0;;
-            1|2|3|4) ;;
+            1) list_user_links; continue;;
+            2|3|4) ;;
             *) warn '请输入菜单编号。'; continue;;
         esac
         list_users
@@ -532,7 +567,6 @@ manage_users() {
             .server_port == $port or any((.servers // [])[]; (.server_port // .port) == $port and .disabled != true)
         ' "$CONFIG" >/dev/null; then
             case "$choice" in
-                1) show "$user_port"; continue;;
                 2) warn '该端口已配置。'; continue;;
             esac
         elif [ "$choice" != 2 ]; then
