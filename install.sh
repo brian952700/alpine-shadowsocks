@@ -168,7 +168,7 @@ show() {
     selected_port=${1:-$primary_port}
     selected=$(jq -ce --argjson port "$selected_port" '[., ((.servers // .shadowsocks // [])[] | select(.disabled != true))] | map(select((.server_port // .port) == $port))[0] // empty' "$CONFIG") || fail "未找到该端口"
     if [ "$selected_port" = "$primary_port" ]; then
-        user_label=admin
+        user_label='admin'
     else
         user_label=$(printf '%s' "$selected" | jq -r '.remarks // .name // "Shadowsocks"')
     fi
