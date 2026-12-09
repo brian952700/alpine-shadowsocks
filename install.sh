@@ -164,9 +164,16 @@ valid_host() {
 
 show() {
     [ -f "$CONFIG" ] || fail "尚未安装"
-    selected_port=${1:-$(jq -r .server_port "$CONFIG")}
+    primary_port=$(jq -r .server_port "$CONFIG")
+    selected_port=${1:-$primary_port}
     selected=$(jq -ce --argjson port "$selected_port" '[., ((.servers // .shadowsocks // [])[] | select(.disabled != true))] | map(select((.server_port // .port) == $port))[0] // empty' "$CONFIG") || fail "未找到该端口"
+    if [ "$selected_port" = "$primary_port" ]; then
+        user_label=admin
+    else
+        user_label=$(printf '%s' "$selected" | jq -r '.remarks // .name // "Shadowsocks"')
+    fi
     line
+    printf '  用户       %s\n' "$user_label" >&3
     printf '  连接信息\n\n  监听地址   %s\n  端口       %s · TCP / UDP\n  加密方式   %s\n  配置文件   %s\n' \
         "$(printf '%s' "$selected" | jq -r '.server // .address')" "$selected_port" "$(printf '%s' "$selected" | jq -r .method)" "$CONFIG" >&3
     host=${SS_HOST:-}
@@ -180,8 +187,8 @@ show() {
     if [ -n "$host" ] && valid_host "$host"; then
         case "$host" in *:*) host="[$host]";; esac
         credentials=$(printf '%s' "$selected" | jq -jr '.method,":",.password' | base64 | tr -d '\n=' | tr '+/' '-_')
-        port=$selected_port
-        printf '\n%s  客户端导入链接（含密码）：%s\n\nss://%s@%s:%s#Shadowsocks\n' "$green" "$reset" "$credentials" "$host" "$port"
+        link_label=$(printf '%s' "$user_label" | jq -sRr @uri)
+        printf '\n%s  客户端导入链接（含密码）：%s\n\nss://%s@%s:%s#%s\n' "$green" "$reset" "$credentials" "$host" "$selected_port" "$link_label"
     else
         printf '%s\n' "公网 IP 查询失败。生成链接：SS_HOST=你的公网IP或域名 sh install.sh show" "可在指定 SS_HOST 后重新查看。"
     fi
@@ -421,7 +428,7 @@ EOF
 list_users() {
     jq -r '
         . as $root | [., ((.servers // .shadowsocks // [])[] | select(.disabled != true))]
-        | .[] | "  \(.server_port // .port)  \(.method)  \(if .server_port == $root.server_port then "主用户" else (.remarks // .name // "附加用户") end)"
+        | .[] | "  \(.server_port // .port)  \(.method)  \(if .server_port == $root.server_port then "admin（主用户）" else (.remarks // .name // "附加用户") end)"
     ' "$CONFIG"
 }
 

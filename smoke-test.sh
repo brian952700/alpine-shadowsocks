@@ -18,7 +18,7 @@ SS_HOST=example.com SS_START=0 sh /src/install.sh > /tmp/ui-success.out
 cat /tmp/ui-success.out
 grep -F '[1/5]' /tmp/ui-success.out
 grep -F '[5/5]' /tmp/ui-success.out
-grep -F '@example.com:22335#Shadowsocks' /tmp/ui-success.out
+grep -F '@example.com:22335#admin' /tmp/ui-success.out
 if grep -q "$(printf '\033')" /tmp/ui-success.out; then exit 1; fi
 jq -e '.server == "::" and .ipv6_only == false and .server_port == 22335 and .password == "12345@" and .method == "aes-256-gcm"' /etc/ss-alpine/config.json
 # Reinstall must preserve an older IPv4-only configuration byte for byte.
@@ -71,7 +71,7 @@ PY
 kill -0 "$pid"
 
 link=$(SS_HOST=2001:db8::1 sh /src/install.sh show)
-printf '%s\n' "$link" | grep -F '@[2001:db8::1]:22336#Shadowsocks'
+printf '%s\n' "$link" | grep -F '@[2001:db8::1]:22336#admin'
 
 # Real terminal: optional interaction must cancel cleanly and honor NO_COLOR.
 NO_COLOR=1 python3 - <<'PY'
@@ -209,13 +209,14 @@ elif action not in ("stop", "daemon-reload", "reset-failed"):
         return subprocess.run(["sh", "/src/install.sh", "--non-interactive"],
                               env=environment, text=True, capture_output=True, timeout=60)
 
-    def menu(steps):
+    def menu(steps, link_label=None):
         pid, fd = pty.fork()
         if pid == 0:
             os.execve("/usr/local/bin/ss", ["ss"], env)
         data = b""
         try:
-            for prompt, answer in steps + [("请选择：", "0")]:
+            expected_link = [(link_label, None)] if link_label else []
+            for prompt, answer in steps + expected_link + [("请选择：", "0")]:
                 marker = prompt.encode()
                 deadline = time.monotonic() + 20
                 while marker not in data:
@@ -223,7 +224,8 @@ elif action not in ("stop", "daemon-reload", "reset-failed"):
                     if select.select([fd], [], [], 0.2)[0]:
                         data += os.read(fd, 4096)
                 data = data.split(marker, 1)[1]
-                os.write(fd, (answer + "\n").encode())
+                if answer is not None:
+                    os.write(fd, (answer + "\n").encode())
             _, status = os.waitpid(pid, 0)
             pid = None
             assert os.waitstatus_to_exitcode(status) == 0
@@ -260,7 +262,7 @@ elif action not in ("stop", "daemon-reload", "reset-failed"):
             extra_port = extra.getsockname()[1]
         port_prompt = ("输入端口", str(extra_port))
         menu([("请选择：", "2"), port_prompt, ("用户名称", "alice"),
-              ("输入隐藏）：", "")])
+              ("输入隐藏）：", "")], link_label=f"@example.com:{extra_port}#alice")
         account = json.loads(config.read_text())["servers"][0]
         assert account["server_port"] == extra_port and account["remarks"] == "alice"
         assert len(account["password"]) == 48
