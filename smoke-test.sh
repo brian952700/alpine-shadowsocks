@@ -20,7 +20,7 @@ grep -F '[1/5]' /tmp/ui-success.out
 grep -F '[5/5]' /tmp/ui-success.out
 grep -F '@example.com:22335#admin' /tmp/ui-success.out
 if grep -q "$(printf '\033')" /tmp/ui-success.out; then exit 1; fi
-jq -e '.server == "::" and .ipv6_only == false and .server_port == 22335 and .password == "12345@" and .method == "aes-256-gcm"' /etc/ss-alpine/config.json
+jq -e '.server == "::" and .ipv6_only == false and .server_port == 22335 and (.password | test("^[0-9a-f]{48}$")) and .method == "aes-256-gcm"' /etc/ss-alpine/config.json
 # Reinstall must preserve an older IPv4-only configuration byte for byte.
 jq -c '.server="0.0.0.0" | .server_port=22336 | .password="existing-password" | del(.ipv6_only)' /etc/ss-alpine/config.json > /tmp/old.json
 cat /tmp/old.json > /etc/ss-alpine/config.json

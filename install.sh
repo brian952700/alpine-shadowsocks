@@ -126,17 +126,18 @@ interactive_config() {
         prompt '监听端口' "${SS_PORT:-22335}"; SS_PORT=${answer:-${SS_PORT:-22335}}
         prompt '加密方式' "${SS_METHOD:-aes-256-gcm}"; SS_METHOD=${answer:-${SS_METHOD:-aes-256-gcm}}
         prompt '监听地址（:: 双栈 / 0.0.0.0 IPv4）' "${SS_LISTEN:-::}"; SS_LISTEN=${answer:-${SS_LISTEN:-::}}
-        if [ "${SS_PASSWORD-12345@}" = '12345@' ]; then
-            warn '回车将使用公开默认密码 12345@，公网部署请自设密码。'
+        if [ "${SS_PASSWORD+x}" ]; then
+            printf '  密码 [回车使用 SS_PASSWORD，输入隐藏]：' >&3
+        else
+            printf '  密码 [回车随机生成，输入隐藏]：' >&3
         fi
-        printf '  密码 [回车使用默认值，输入隐藏]：' >&3
         stty -echo < /dev/tty
         tty_hidden=1
         IFS= read -r answer < /dev/tty || fail "未读取到密码"
         stty echo < /dev/tty
         tty_hidden=0
         printf '\n' >&3
-        SS_PASSWORD=${answer:-${SS_PASSWORD-12345@}}
+        if [ -n "$answer" ]; then SS_PASSWORD=$answer; fi
         prompt '公网域名或 IP（留空自动查询）' "${SS_HOST:-自动}"
         SS_HOST=${answer:-${SS_HOST:-}}
         printf '\n  端口 %s · %s · 监听 %s\n  开始安装？Y/n [Y]：' "$SS_PORT" "$SS_METHOD" "$SS_LISTEN" >&3
@@ -150,7 +151,7 @@ usage() {
 首次安装在终端中默认询问配置。--non-interactive 跳过询问，--interactive 强制交互。
 SS_PORT / SS_PASSWORD / SS_METHOD 仅用于首次安装；其他选项见说明：
   SS_PORT=22335
-  SS_PASSWORD=12345@
+  SS_PASSWORD=自定义密码（未设置则随机生成）
   SS_METHOD=aes-256-gcm（或 chacha20-ietf-poly1305 / aes-128-gcm）
   SS_HOST=公网IP或域名（生成连接链接时使用）
   SS_LISTEN=::（首次默认双栈；已有安装仅在显式设置时修改监听）
@@ -466,6 +467,12 @@ $records
 EOF
 }
 
+generate_password() {
+    random_password=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
+    [ "${#random_password}" = 48 ] || fail '生成随机密码失败'
+    printf '%s\n' "$random_password"
+}
+
 change_user_password() {
     printf '  新密码（留空随机生成，输入隐藏）：' >&3
     stty -echo < /dev/tty
@@ -476,8 +483,7 @@ change_user_password() {
     printf '\n' >&3
     user_password=$answer
     if [ -z "$user_password" ]; then
-        user_password=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
-        [ "${#user_password}" = 48 ] || fail '生成随机密码失败'
+        user_password=$(generate_password)
     fi
 }
 
@@ -627,9 +633,6 @@ esac
 if [ "$interactive" = 1 ]; then interactive_config; else heading; fi
 acquire_lock
 valid_host "${SS_HOST:-}" || fail "SS_HOST 格式不正确"
-if [ ! -f "$CONFIG" ] && [ "${SS_PASSWORD-12345@}" = '12345@' ]; then
-    warn '本次使用公开默认密码 12345@。'
-fi
 mkdir -p /var/log/ss-alpine
 chmod 700 /var/log/ss-alpine
 log=$(mktemp /var/log/ss-alpine/install.log.XXXXXX)
@@ -652,7 +655,11 @@ if [ ! -f "$CONFIG" ]; then
         fail "端口必须为 1024–65535"
     fi
     case "$method" in chacha20-ietf-poly1305|aes-256-gcm|aes-128-gcm) ;; *) fail "不支持的加密方式";; esac
-    password=${SS_PASSWORD-12345@}
+    if [ "${SS_PASSWORD+x}" ]; then
+        password=$SS_PASSWORD
+    else
+        password=$(generate_password)
+    fi
     [ -n "$password" ] || fail "密码不能为空"
 fi
 ok '系统与配置参数检查完成'

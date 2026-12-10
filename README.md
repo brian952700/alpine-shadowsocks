@@ -17,14 +17,14 @@ wget -O /tmp/ss-install.sh https://raw.githubusercontent.com/brian952700/alpine-
   "server": "::",
   "server_port": 22335,
   "method": "aes-256-gcm",
-  "password": "12345@",
+  "password": "<随机生成>",
   "mode": "tcp_and_udp",
   "timeout": 300,
   "ipv6_only": false
 }
 ```
 
-`::` 配合 `ipv6_only:false` 同时接收 IPv6 和 IPv4，支持 TCP/UDP。主机必须启用 IPv6；脚本不会修改内核网络设置。默认密码按用户要求保留为公开的 `12345@`。
+`::` 配合 `ipv6_only:false` 同时接收 IPv6 和 IPv4，支持 TCP/UDP。主机必须启用 IPv6；脚本不会修改内核网络设置。首次安装默认随机生成 48 位十六进制密码，安装完成后可通过导入链接使用。
 
 ## 自定义与连接链接
 
