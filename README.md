@@ -1,100 +1,89 @@
-# Shadowsocks 一键安装（Alpine / Debian 12+）
+# Shadowsocks 一键安装与多用户管理
 
-支持 Alpine Linux 稳定版（OpenRC），以及 Debian 12 及以上正式版本（systemd）。Debian 支持 amd64、arm64，使用官方 shadowsocks-rust v1.25.0 的 musl 二进制，并使用脚本内固定的 SHA256 核对下载包；Alpine 使用匹配系统版本的官方 community 软件包。
+支持 Alpine Linux 稳定版（OpenRC）和 Debian 12 及以上正式版本（systemd）。Alpine 使用与系统版本匹配的 community 软件包。Debian 支持 amd64、arm64，下载官方 shadowsocks-rust v1.25.0 的 musl 二进制并验证脚本内固定的 SHA-256。
 
-## 一键安装
+## 安装或升级
 
-以 root 执行：
-
-```sh
-wget -O /tmp/ss-install.sh https://raw.githubusercontent.com/brian952700/alpine-shadowsocks/main/install.sh && sh /tmp/ss-install.sh
-```
-
-默认配置：
-
-```json
-{
-  "server": "::",
-  "server_port": 22335,
-  "method": "aes-256-gcm",
-  "password": "<随机生成>",
-  "mode": "tcp_and_udp",
-  "timeout": 300,
-  "ipv6_only": false
-}
-```
-
-`::` 配合 `ipv6_only:false` 同时接收 IPv6 和 IPv4，支持 TCP/UDP。主机必须启用 IPv6；脚本不会修改内核网络设置。首次安装默认随机生成 48 位十六进制密码，安装完成后可通过导入链接使用。
-
-## 自定义与连接链接
+在服务器上以 root 执行以下命令。
 
 ```sh
-SS_PORT=22335 SS_METHOD=aes-256-gcm SS_PASSWORD=你的密码 SS_HOST=你的公网域名 sh /tmp/ss-install.sh
-SS_HOST=2001:db8::1234 sh /tmp/ss-install.sh show
+f=$(mktemp) && wget -O "$f" https://raw.githubusercontent.com/brian952700/alpine-shadowsocks/main/install.sh && sh "$f"
 ```
 
-安装完成后会自动查询公网 IP 并输出可导入客户端的 `ss://` 链接：优先查询 IPv4，失败后查询 IPv6。查询使用 ipify HTTPS 服务（api.ipify.org / api6.ipify.org），每次最多5秒，不发送密码。
+- **首次安装**在交互终端依次询问监听端口、加密方式、监听地址、密码和公网地址。直接回车采用默认值。主用户为 `admin`，默认端口 `22335`，加密方式 `aes-256-gcm`。密码输入隐藏，留空自动生成 48 位十六进制随机密码。
+- **已有安装**默认保留用户、端口、密码、监听地址及加密方式，更新本地管理脚本。安装时检查所有用户的配置。依赖和程序已满足要求时跳过下载。服务已运行且无需应用变更时保留现有进程。
+- **安装完成**会显示主用户的 `ss://` 导入链接。链接包含密码，请勿将终端截图或链接公开。运行 `ss` 进入管理菜单。
 
-可通过 SS_HOST 指定公网域名、IPv4 或不带方括号的 IPv6，设置后不再查询公网 IP。NAT 服务器请指定对外地址，并确认默认端口与公网映射端口一致。链接包含密码。查询失败时，可按提示设置 SS_HOST 后重新执行 show。
+默认监听 `::`，使用 `ipv6_only: false` 和 `tcp_and_udp`。系统需要启用 IPv6。仅使用 IPv4 的主机请在安装时填 `0.0.0.0`。请按需放行云安全组、主机防火墙和 NAT 映射中的 TCP、UDP 端口。脚本不会修改这些网络规则。
 
-首次安装可设置 SS_PORT、SS_METHOD、SS_PASSWORD。安装时可通过 SS_LISTEN 设置监听地址，应用于新配置和已有配置：
+## 管理菜单
+
+在 root 交互终端执行 `ss`。带参数的 `ss -lntup` 等命令仍调用系统工具。已有自定义 `/usr/local/bin/ss` 时会保留它，菜单可用 `sh /etc/ss-alpine/manage.sh menu` 打开。
+
+| 编号 | 功能 | 操作说明 |
+| --- | --- | --- |
+| 1 | 用户和链接 | 直接列出所有启用用户的名称及完整链接，链接备注包含用户名 |
+| 2 | 新增用户 | 输入用户名，接受建议的空闲端口或自行指定，密码留空则随机生成 |
+| 3 | 修改用户 | 按编号选择，可改名、改密、改监听端口、设置公网映射端口或查看链接 |
+| 4 | 删除用户 | 选编号后确认，主用户不能删除 |
+| 5 / 6 / 7 | 启动、停止、重启 | 停止前需确认，启动和重启后核对服务进程及各用户的 TCP / UDP 监听 |
+| 8 | 查看日志 | 查看最近一次操作及可用的系统服务日志 |
+| 9 | 公网地址 | 保存域名或 IP，或恢复自动查询并刷新缓存 |
+| 10 | 检查更新 | 比较本机管理脚本和仓库 main 的内容，有差异时显示升级命令 |
+| 11 | 备份与恢复 | 备份当前配置，或选择上次验证通过的配置、近期备份恢复 |
+| 12 | 卸载 | 确认后移除服务和脚本管理的菜单入口，保留程序、配置和备份 |
+| 0 | 退出 | 子菜单中返回上一级 |
+
+修改用户名、分享地址或公网端口不会重启服务。运行期间增删用户、改密、改监听端口或恢复不同的配置会重启服务，现有连接可能短暂中断。服务停止时，修改会保存，等下次启动再应用。每个新增的监听端口都需要独立放行。
+
+### NAT 和公网地址
+
+例如主机监听 `22335`，公网通过 `ss.example.com:443` 访问。先在供应商面板将公网 443 映射到主机 22335，再在菜单第 9 项保存 `ss.example.com`，第 3 项选择用户并把公网端口设置为 `443`。生成的链接将使用 `ss.example.com:443`，监听仍为 `22335`。设置公网端口时回车可恢复跟随监听端口。
+
+所有用户共用一个公网地址。首次安装填入的域名或 IP 会保存。未指定地址时，通过 HTTPS 向 ipify 查询公网 IP，先 IPv4 再 IPv6，每次最多 5 秒，成功结果缓存 10 分钟。查询不发送用户密码。IPv6 地址输入时不用方括号，生成链接时自动添加。
+
+## 脚本参数与命令
+
+以下安装示例使用上面下载命令在同一个终端中设置的 `$f`，也可直接将其替换为已下载的脚本路径。需要自定义首次安装时，先仅执行下载步骤。
 
 ```sh
-SS_LISTEN=0.0.0.0 sh /tmp/ss-install.sh
+f=$(mktemp) && wget -O "$f" https://raw.githubusercontent.com/brian952700/alpine-shadowsocks/main/install.sh
+SS_HOST=ss.example.com SS_PORT=22335 SS_PUBLIC_PORT=443 sh "$f" --non-interactive
 ```
 
-以上适合未启用 IPv6 的主机，仅监听 IPv4。
+| 参数 | 作用 |
+| --- | --- |
+| `--interactive` / `--non-interactive` | 强制交互或跳过询问。首次安装无终端时默认跳过 |
+| `SS_PORT` / `SS_PUBLIC_PORT` | 首次安装的监听端口（1024–65535）及公网端口（1–65535） |
+| `SS_PASSWORD` / `SS_METHOD` | 首次安装的密码及加密方式，支持 aes-256-gcm、aes-128-gcm、chacha20-ietf-poly1305 |
+| `SS_HOST` | 首次安装时保存。已有配置时临时覆盖本次输出的地址 |
+| `SS_LISTEN` | 显式设置会修改所有用户的监听地址。例如 `SS_LISTEN=:: sh "$f"` 切换双栈 |
+| `SS_REFRESH=1` | 主动刷新软件包或重新下载 Debian 程序 |
+| `SS_START=0` | 仅准备文件并设置开机启动，本次不启动或重启。下次正常安装、通过菜单或脚本启动时应用 |
+| `NO_COLOR=1` | 关闭彩色提示。重定向输出和 `TERM=dumb` 时也会关闭颜色 |
 
-## 升级已有安装
-
-重新下载并运行脚本。保留原端口、密码、加密方式；已有监听地址和 IPv6 设置也会保留。需要把旧配置切换为双栈时，运行 `SS_LISTEN=:: sh /tmp/ss-install.sh`。安装成功后，旧配置保存在同目录的 `config.json.bak.*`。
-
-依赖齐全时会跳过软件包刷新。Debian 检查本地二进制版本，缺失或版本不匹配时下载并校验发布包。想重新下载或刷新软件包时，可运行 `SS_REFRESH=1 sh /tmp/ss-install.sh`。运行中的服务只在程序、配置或服务文件需要更新时重启。安装会确认服务进程已打开配置要求的 TCP/UDP 端口。
-
-升级失败时，脚本尝试恢复它替换的配置、服务文件和 Debian 二进制，并恢复原服务状态。APT/APK 已安装或更新的系统软件包由包管理器管理。脚本通过 `/run/lock/ss-alpine.install` 串行执行安装和服务操作。若进程被强制终止且锁目录仍在，请先确认没有相关操作运行，再移除空的锁目录。
-
-为兼容原安装，两种系统沿用服务名 `ss-alpine`、用户 `ss-alpine` 和配置路径 `/etc/ss-alpine/config.json`。
-
-## 管理
+安装后可以直接调用本机脚本。手工改动配置后请执行 `restart`。
 
 ```sh
-sh /tmp/ss-install.sh status
-sh /tmp/ss-install.sh restart
-sh /tmp/ss-install.sh stop
-sh /tmp/ss-install.sh start
-jq -r .password /etc/ss-alpine/config.json
-sh /tmp/ss-install.sh uninstall
+manager=/etc/ss-alpine/manage.sh
+sh "$manager" show
+SS_HOST=2001:db8::1234 sh "$manager" show
+sh "$manager" status
+sh "$manager" start
+sh "$manager" stop
+sh "$manager" restart
 ```
 
-卸载移除服务，保留配置及程序。Debian 使用 systemd，日志可用 `journalctl -u ss-alpine -e` 查看；Alpine 使用 OpenRC。手工改配置后运行 restart。
+## 配置、日志与恢复
 
-`SS_START=0 sh /tmp/ss-install.sh` 只准备文件并设置开机启动。下次正常运行安装脚本时，会启动服务或重启已有进程以应用已准备的变更。
+服务和运行账号沿用 `ss-alpine`。主配置为 `/etc/ss-alpine/config.json`。脚本检查用户名、监听端口和公网端口是否重复，并校验地址、密码、加密方式和传输模式。安装及管理操作共用 `/run/lock/ss-alpine.install` 目录锁。异常中断后如有残留，请先确认没有相关操作正在运行，再移除空锁目录。
 
-## 网络与验证
+- 自动和手动备份合计保留最近 5 份 `config.json.bak.*`。上次验证通过的配置单独保存为 `config.last-good.json`。备份仅限 root 读取，恢复会替换所有用户及密码。
+- 连续多次准备升级时，保留首次准备前的配置、服务文件和可用的 Debian 程序。应用失败时尝试恢复原文件及服务状态。系统包管理器已做的变更不会自动回退。
+- `/var/log/ss-alpine/` 保留最近 10 份操作日志。Debian 还可用 `journalctl --no-pager -u ss-alpine -n 50` 查看服务日志。
 
-放行 IPv4 和 IPv6 防火墙及云安全组中所选端口的 TCP/UDP。NAT 主机还需配置对应的端口映射；脚本不会修改这些规则。IPv6 公网访问需要主机本身拥有可路由 IPv6 地址。
+## 验证范围
 
-自动检查覆盖 ShellCheck、Alpine、Debian 12 和 Debian 13 中的安装、配置迁移、服务文件生成，以及实际进程的 IPv4/IPv6 TCP 监听。容器检查不验证真实主机的开机启动、外部防火墙或公网端到端代理连接。
+GitHub Actions 运行 ShellCheck，并在 Alpine 3.22、Debian 12 和 Debian 13 容器中测试安装、配置迁移、IPv4 / IPv6 TCP 连接和 UDP 监听归属。Debian 容器通过模拟 systemd 操作真实的 ssserver 进程，还测试终端菜单、端口冲突、恢复备份和连续准备升级后的回退。容器不验证真实主机的开机启动、外部防火墙或公网端到端代理连接。
 
-参考：[shadowsocks-rust 官方文档](https://github.com/shadowsocks/shadowsocks-rust)。
-
-
-## 安装界面与可选交互
-
-首次安装在终端中默认询问端口、密码等配置。使用 `--non-interactive` 可跳过询问。终端中按五个步骤显示进度，使用青色标注步骤、绿色标注成功、黄色标注提醒、红色标注错误；重定向输出和 `TERM=dumb` 自动关闭颜色，也可设置 `NO_COLOR=1`。
-
-详细安装输出保存至 `/var/log/ss-alpine/install.log.随机值`（目录仅 root 可访问）。安装失败时显示日志末尾及路径；安装成功时突出配置摘要、完整 SS 链接和常用命令。安装过程不显示服务日志分页器，也不把密码作为独立字段打印；SS 链接本身包含凭据。
-
-需要逐项设置时：
-
-```sh
-sh /tmp/ss-install.sh --interactive
-```
-
-首次安装可设置端口、加密方式、监听地址、密码和公网地址；回车使用默认值，密码输入隐藏，最后确认后开始安装。已有配置会询问是否保留配置升级，选择取消不会修改安装。非交互终端自动跳过询问，可通过环境变量指定配置。
-
-### 多用户管理
-
-重新下载并运行安装脚本后，在 root 的交互终端输入 `ss` 打开菜单。选第 1 项会直接列出所有用户名和对应导入链接。菜单也可新增用户、修改密码或删除附加用户。主用户默认名为 `admin`，支持改密。导入链接会带上对应的用户名，客户端可将其显示为节点名称。新增用户使用独立端口和密码，密码留空时随机生成。新增端口也需按所用传输模式放行。
-
-修改用户配置时会重启服务，其他用户的连接可能短暂中断。带参数的 `ss` 仍执行系统网络诊断命令。若已有自定义 `/usr/local/bin/ss`，可运行 `sh /etc/ss-alpine/manage.sh menu` 打开菜单。NAT 主机可使用 `SS_HOST=你的公网域名 ss` 生成链接。
+[shadowsocks-rust 官方项目](https://github.com/shadowsocks/shadowsocks-rust)

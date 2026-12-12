@@ -20,7 +20,15 @@ grep -F '[1/5]' /tmp/ui-success.out
 grep -F '[5/5]' /tmp/ui-success.out
 grep -F '@example.com:22335#admin' /tmp/ui-success.out
 if grep -q "$(printf '\033')" /tmp/ui-success.out; then exit 1; fi
-jq -e '.server == "::" and .ipv6_only == false and .server_port == 22335 and (.password | test("^[0-9a-f]{48}$")) and .method == "aes-256-gcm"' /etc/ss-alpine/config.json
+jq -e '.ss_host == "example.com" and .server == "::" and .ipv6_only == false and .server_port == 22335 and (.password | test("^[0-9a-f]{48}$")) and .method == "aes-256-gcm"' /etc/ss-alpine/config.json
+# An invalid additional user must not modify the live files or trigger a restart.
+cp /etc/ss-alpine/config.json /tmp/initial.json
+jq '.servers = [. + {remarks:"duplicate"}]' /tmp/initial.json > /tmp/invalid.json
+cat /tmp/invalid.json > /etc/ss-alpine/config.json
+if SS_START=0 sh /src/install.sh > /tmp/invalid.out 2>&1; then exit 1; fi
+grep -F '监听端口重复' /tmp/invalid.out
+cmp /tmp/invalid.json /etc/ss-alpine/config.json
+cat /tmp/initial.json > /etc/ss-alpine/config.json
 # Reinstall must preserve an older IPv4-only configuration byte for byte.
 jq -c '.server="0.0.0.0" | .server_port=22336 | .password="existing-password" | del(.ipv6_only)' /etc/ss-alpine/config.json > /tmp/old.json
 cat /tmp/old.json > /etc/ss-alpine/config.json
@@ -212,7 +220,9 @@ elif action not in ("stop", "daemon-reload", "reset-failed"):
     def menu(steps, link_label=None):
         pid, fd = pty.fork()
         if pid == 0:
-            os.execve("/usr/local/bin/ss", ["ss"], env)
+            menu_env = env.copy()
+            menu_env.pop("SS_HOST", None)
+            os.execve("/usr/local/bin/ss", ["ss"], menu_env)
         data = b""
         try:
             expected_link = [(link_label, None)] if link_label else []
@@ -220,9 +230,14 @@ elif action not in ("stop", "daemon-reload", "reset-failed"):
                 marker = prompt.encode()
                 deadline = time.monotonic() + 20
                 while marker not in data:
-                    assert time.monotonic() < deadline, data
+                    assert time.monotonic() < deadline, (prompt, data.decode(errors="replace"))
                     if select.select([fd], [], [], 0.2)[0]:
-                        data += os.read(fd, 4096)
+                        try:
+                            part = os.read(fd, 4096)
+                        except OSError as exc:
+                            raise AssertionError((prompt, data.decode(errors="replace"))) from exc
+                        assert part, (prompt, data)
+                        data += part
                 data = data.split(marker, 1)[1]
                 if answer is not None:
                     os.write(fd, (answer + "\n").encode())
@@ -255,27 +270,76 @@ elif action not in ("stop", "daemon-reload", "reset-failed"):
         assert activated.returncode == 0, activated.stdout + activated.stderr
         assert pidfile.read_text() != before_pid, activated.stdout
         wait_for_listener("127.0.0.3")
-        previous = config.read_bytes()
+        good = config.with_name("config.last-good.json")
+        marker = config.with_name(".restart-pending")
+        prior = config.with_name(".pending-rollback")
+        assert good.read_bytes() == config.read_bytes() and not marker.exists()
 
         with socket.socket() as extra:
             extra.bind(("127.0.0.3", 0))
             extra_port = extra.getsockname()[1]
-        port_prompt = ("输入端口", str(extra_port))
-        menu([("请选择：", "2"), port_prompt, ("用户名称", "alice"),
-              ("输入隐藏）：", "")], link_label=f"@example.com:{extra_port}#alice")
-        menu([("请选择：", "1"), (f"@example.com:{port}#admin", None),
+        choose = "请选择："
+        select_user = "请选择用户编号"
+        hidden = "输入隐藏）："
+        edit = [(choose, "3"), (select_user, "2")]
+        remove = [(choose, "4"), (select_user, "2"), ("[y/N]：", "y")]
+        menu([(choose, "2"), ("用户名称", "alice"), ("监听端口", str(extra_port)),
+              (hidden, "")], link_label=f"@example.com:{extra_port}#alice")
+        menu([(choose, "1"), (f"@example.com:{port}#admin", None),
               (f"@example.com:{extra_port}#alice", None)])
         account = json.loads(config.read_text())["servers"][0]
         assert account["server_port"] == extra_port and account["remarks"] == "alice"
         assert len(account["password"]) == 48
         with socket.create_connection(("127.0.0.3", extra_port), timeout=1):
             pass
-        menu([("请选择：", "3"), port_prompt, ("输入隐藏）：", "replacement")])
+
+        before_pid = pidfile.read_text()
+        before = config.read_bytes()
+        menu([(choose, "4"), (select_user, "1"), ("主用户不能删除", None)])
+        menu(edit + [(choose, "1"), ("用户名称", "admin"), ("用户名重复", None)])
+        menu(edit + [(choose, "4"), ("公网端口", str(port)), ("公网端口重复", None)])
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.3", 0))
+            busy.listen()
+            menu(edit + [(choose, "3"), ("监听端口", str(busy.getsockname()[1])), ("正在使用", None)])
+        assert before == config.read_bytes()
+
+        menu(edit + [(choose, "1"), ("用户名称", "bob")], f"@example.com:{extra_port}#bob")
+        menu(edit + [(choose, "4"), ("公网端口", "8443")], "@example.com:8443#bob")
+        menu([(choose, "9"), (choose, "1"), ("公网域名或 IP（", "2001:db8::5")])
+        menu([(choose, "1"), (f"@[2001:db8::5]:{port}#admin", None),
+              ("@[2001:db8::5]:8443#bob", None)])
+        assert pidfile.read_text() == before_pid
+        assert good.read_bytes() == config.read_bytes()
+        menu(edit + [(choose, "2"), (hidden, "replacement")], "@[2001:db8::5]:8443#bob")
         assert json.loads(config.read_text())["servers"][0]["password"] == "replacement"
-        menu([("请选择：", "4"), port_prompt, ("[y/N]：", "y")])
+        assert pidfile.read_text() != before_pid
+
+        menu([(choose, "6"), ("[y/N]：", "y")])
+        menu(edit + [(choose, "2"), (hidden, "pending-pass")])
+        assert not pidfile.exists() and marker.exists() and prior.is_dir()
+        menu([(choose, "5"), ("已验证监听端口", None)])
+        assert not marker.exists() and not prior.exists()
+        assert json.loads(good.read_text())["servers"][0]["password"] == "pending-pass"
+        before_pid = pidfile.read_text()
+        menu([(choose, "7"), ("已验证监听端口", None)])
+        assert pidfile.read_text() != before_pid
+
+        menu([(choose, "11"), (choose, "1"), ("已备份到", None)])
+        two_users = config.read_bytes()
+        menu(remove)
+        assert not json.loads(config.read_text())["servers"]
+        menu([(choose, "11"), (choose, "2"), ("选择备份编号", "2"), ("[y/N]：", "y")])
+        assert config.read_bytes() == two_users
+        menu(remove)
         assert not json.loads(config.read_text())["servers"]
         wait_for_listener("127.0.0.3")
         previous = config.read_bytes()
+        backups = list(config.parent.glob("config.json.bak.*"))
+        assert len(backups) == 5 and all(p.stat().st_mode & 0o777 == 0o600 for p in backups + [good])
+        logs = list(Path("/var/log/ss-alpine").glob("install.log.*"))
+        assert len(logs) == 10 and all(b"pending-pass" not in p.read_bytes() for p in logs)
+        print("Numbered menu, links, NAT, validation, stopped edits, activation and restore passed")
 
         with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
             tcp.bind(("127.0.0.1", port))
@@ -286,6 +350,18 @@ elif action not in ("stop", "daemon-reload", "reset-failed"):
             assert "安装完成，服务正在运行" not in conflict.stdout, conflict.stdout
             assert config.read_bytes() == previous, conflict.stdout + conflict.stderr
             assert (state / "enabled").exists(), conflict.stdout
+            wait_for_listener("127.0.0.3")
+            # Two consecutive prepares must retain the original running state.
+            old_pid = pidfile.read_text()
+            for address in ("127.0.0.4", "127.0.0.1"):
+                result = install(dict(env, SS_LISTEN=address, SS_START="0"))
+                assert result.returncode == 0, result.stdout + result.stderr
+                assert pidfile.read_text() == old_pid
+                assert (prior / "config").read_bytes() == previous
+            result = install(env)
+            assert result.returncode != 0, result.stdout + result.stderr
+            assert not marker.exists() and not prior.exists(), result.stdout + result.stderr
+            assert config.read_bytes() == previous == good.read_bytes(), result.stdout + result.stderr
             wait_for_listener("127.0.0.3")
     finally:
         manager("stop")
